@@ -5,6 +5,7 @@ import type { CommandExecutor } from '../commands/executor.js';
 import type { ExecutionContext } from '../commands/types.js';
 import { BridgeAdapter, type MCPToolDefinition } from './adapter.js';
 import { createLogger } from '../logging.js';
+import { randomUUID } from 'node:crypto';
 
 const logger = createLogger('mcp-server');
 
@@ -18,6 +19,8 @@ export interface BridgeServerOptions {
 	version?: string;
 	/** Port for SSE transport (default: 3100) */
 	ssePort?: number;
+	/** Bearer token for SSE transport authentication. Auto-generated if not provided. */
+	authToken?: string;
 }
 
 export interface MCPRequest {
@@ -84,6 +87,9 @@ export class BridgeServer {
 	private version: string;
 	private ssePort: number;
 
+	/** Bearer token required for SSE transport authentication */
+	readonly authToken: string;
+
 	/** Active SSE connections that receive notifications */
 	private sseClients = new Set<ServerResponse>();
 
@@ -104,6 +110,7 @@ export class BridgeServer {
 		this.name = options.name ?? 'open-browser';
 		this.version = options.version ?? '0.1.0';
 		this.ssePort = options.ssePort ?? 3100;
+		this.authToken = options.authToken ?? randomUUID();
 	}
 
 	// ── Static resource definitions ──
@@ -506,24 +513,29 @@ export class BridgeServer {
 
 	// ── SSE transport ──
 
+	/** Verify the Authorization header contains a valid bearer token. */
+	private authenticateRequest(req: IncomingMessage): boolean {
+		const authHeader = req.headers.authorization;
+		if (!authHeader) return false;
+		const [scheme, token] = authHeader.split(' ', 2);
+		if (scheme?.toLowerCase() !== 'bearer') return false;
+		return token === this.authToken;
+	}
+
 	/**
 	 * Start an HTTP server that exposes the MCP protocol over Server-Sent Events.
+	 * The server binds to 127.0.0.1 only and requires a bearer token for authentication.
 	 *
 	 * Endpoints:
 	 * - GET  /sse       -- SSE event stream for notifications and responses
 	 * - POST /message   -- Send JSON-RPC requests
-	 * - GET  /health    -- Health check
+	 * - GET  /health    -- Health check (unauthenticated)
 	 */
 	async startSSE(port?: number): Promise<void> {
 		const http = await import('node:http');
 		const listenPort = port ?? this.ssePort;
 
 		this.httpServer = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
-			// CORS headers for browser clients
-			res.setHeader('Access-Control-Allow-Origin', '*');
-			res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-			res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
 			if (req.method === 'OPTIONS') {
 				res.writeHead(204);
 				res.end();
@@ -532,16 +544,7 @@ export class BridgeServer {
 
 			const url = req.url ?? '/';
 
-			if (req.method === 'GET' && url === '/sse') {
-				this.handleSSEConnection(res);
-				return;
-			}
-
-			if (req.method === 'POST' && url === '/message') {
-				await this.handleSSEMessage(req, res);
-				return;
-			}
-
+			// Health check does not require authentication
 			if (req.method === 'GET' && url === '/health') {
 				res.writeHead(200, { 'Content-Type': 'application/json' });
 				res.end(JSON.stringify({
@@ -553,13 +556,31 @@ export class BridgeServer {
 				return;
 			}
 
+			// All other endpoints require bearer token authentication
+			if (!this.authenticateRequest(req)) {
+				res.writeHead(401, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify({ error: 'Unauthorized: valid Bearer token required' }));
+				return;
+			}
+
+			if (req.method === 'GET' && url === '/sse') {
+				this.handleSSEConnection(res);
+				return;
+			}
+
+			if (req.method === 'POST' && url === '/message') {
+				await this.handleSSEMessage(req, res);
+				return;
+			}
+
 			res.writeHead(404, { 'Content-Type': 'application/json' });
 			res.end(JSON.stringify({ error: 'Not found' }));
 		});
 
 		return new Promise<void>((resolve) => {
-			this.httpServer!.listen(listenPort, () => {
-				logger.info(`MCP SSE server listening on port ${listenPort}`);
+			this.httpServer!.listen(listenPort, '127.0.0.1', () => {
+				logger.info(`MCP SSE server listening on 127.0.0.1:${listenPort}`);
+				logger.info(`Auth token: ${this.authToken}`);
 				resolve();
 			});
 		});
